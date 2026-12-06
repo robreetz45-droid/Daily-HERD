@@ -259,6 +259,16 @@ kbd{font-family:var(--mono);font-size:11px;background:#071310;border:1px solid v
 .sc-bad{margin-left:8px;padding:2px 7px;border-radius:4px;background:#5A1111;color:#FFD9D9;font-family:var(--mono);font-size:9px;letter-spacing:.06em}
 .sc-clip{margin-left:8px;padding:2px 7px;border-radius:4px;background:#123A2A;color:#8FE0B0;font-family:var(--mono);font-size:9px;letter-spacing:.06em}
 .bringin{margin-top:12px;padding:12px 14px;border:1px solid var(--line2);border-radius:var(--r);background:rgba(255,255,255,.012)}
+
+.pl-state{font-family:var(--mono);font-size:10px;letter-spacing:.05em;margin-bottom:8px}
+.pl-done{color:var(--shine)}
+.pl-todo{color:var(--mist-dim)}
+.pl-row{display:grid;grid-template-columns:42px 1fr;gap:7px;align-items:center;margin-bottom:8px;font-family:var(--mono);font-size:10px;color:var(--mist-dim)}
+.pl-row select{width:100%;background:var(--panel2);color:var(--mist);border:1px solid var(--line2);border-radius:6px;padding:4px 6px;font-size:11px}
+.pl-a{display:flex;gap:6px;flex-wrap:wrap}
+.pl-a button{padding:4px 10px;border-radius:6px;border:1px solid var(--line2);background:var(--panel2);color:var(--mist);font-size:11px;cursor:pointer}
+.pl-a button:hover{border-color:var(--turf-lite);color:var(--shine)}
+.pl-a button[data-p=rec]{border-color:var(--turf-lite)}
 .slidecard{display:grid;grid-template-columns:26px 104px 1fr;gap:9px;align-items:center;padding:8px 10px;border:1px solid var(--line2);border-radius:var(--r);margin-bottom:7px;background:rgba(255,255,255,.012)}
 .slidecard.armed{border-color:var(--shine);background:rgba(125,224,160,.06)}
 .sl-n{font-family:var(--mono);font-size:11px;color:var(--mist-dim);text-align:right}
@@ -337,6 +347,8 @@ kbd{font-family:var(--mono);font-size:11px;background:#071310;border:1px solid v
       <button class="btn sm" id="btnAddStory">Add story</button>
       <button class="btn sm" id="btnBuild">Build script</button>
     </div>
+    <div class="hd">The pledge <span class="n" id="pledgeWhen"></span></div>
+    <div class="deck" id="pledgeBox" style="display:block;border-bottom:0"></div>
     <div class="hd">Slides <span class="n" id="deckState"></span></div>
     <div class="deck" style="border-bottom:0">
       <button class="btn sm" id="btnDeck">Load a slide deck</button>
@@ -700,7 +712,7 @@ function fileExt() {
   return f ? f[2] : "webm";
 }
 
-const BUILD = "2026-11-23e";   /* shown in the tally bar and printed at the top of
+const BUILD = "2026-12-04a";   /* shown in the tally bar and printed at the top of
    every assembly log, so which file the browser actually loaded is never a guess */
 const ovCache = new Map();      // rendered overlays, keyed by what they depend on
 const HAS_GAS = (typeof google !== "undefined" && google.script && google.script.run);
@@ -1885,6 +1897,207 @@ function drawBug(x) {
 }
 
 /* ---------------------------------------------------------------
+   THE PLEDGE
+   Minnesota asks for the Pledge of Allegiance once a week, which is a poor thing
+   to leave to memory. It is recorded once and kept in the browser's own database
+   rather than in memory, so it survives a reload, a new build and a new morning.
+   On the chosen weekday it is in the rundown before the desk is even opened.
+--------------------------------------------------------------- */
+const PLEDGE_DAYS = [["1", "Monday"], ["2", "Tuesday"], ["3", "Wednesday"],
+                     ["4", "Thursday"], ["5", "Friday"]];
+
+function herdDB() {
+  return new Promise((ok, no) => {
+    const rq = indexedDB.open("herd", 1);
+    rq.onupgradeneeded = () => {
+      const db = rq.result;
+      if (!db.objectStoreNames.contains("keep")) db.createObjectStore("keep");
+    };
+    rq.onsuccess = () => ok(rq.result);
+    rq.onerror = () => no(rq.error || new Error("could not open local storage"));
+  });
+}
+function dbPut(key, val) {
+  return herdDB().then(db => new Promise((ok, no) => {
+    const t = db.transaction("keep", "readwrite");
+    t.objectStore("keep").put(val, key);
+    t.oncomplete = () => ok(true);
+    t.onerror = () => no(t.error || new Error("could not save"));
+  }));
+}
+function dbGet(key) {
+  return herdDB().then(db => new Promise((ok, no) => {
+    const t = db.transaction("keep", "readonly");
+    const rq = t.objectStore("keep").get(key);
+    rq.onsuccess = () => ok(rq.result || null);
+    rq.onerror = () => no(rq.error || new Error("could not read"));
+  }));
+}
+function dbDel(key) {
+  return herdDB().then(db => new Promise((ok, no) => {
+    const t = db.transaction("keep", "readwrite");
+    t.objectStore("keep").delete(key);
+    t.oncomplete = () => ok(true);
+    t.onerror = () => no(t.error);
+  }));
+}
+
+function pledgeDay() { return store.get("pledgeDay", "1"); }
+function pledgeDayName() {
+  const d = PLEDGE_DAYS.find(x => x[0] === String(pledgeDay()));
+  return d ? d[1] : "Monday";
+}
+function isPledgeDay(when) {
+  return String((when || new Date()).getDay()) === String(pledgeDay());
+}
+
+/* Keep the saved pledge once, so the panel and the auto-insert share one copy. */
+let pledgeSaved = null;
+
+async function loadPledge() {
+  try { pledgeSaved = await dbGet("pledge"); }
+  catch (e) { pledgeSaved = null; }
+  if (pledgeSaved && pledgeSaved.blob && !pledgeSaved.url)
+    pledgeSaved.url = URL.createObjectURL(pledgeSaved.blob);
+  return pledgeSaved;
+}
+
+async function savePledge(blob, dur, how, name) {
+  const rec = { blob: blob, dur: dur, how: how || "anchor",
+                name: name || "", saved: new Date().toISOString() };
+  await dbPut("pledge", rec);
+  pledgeSaved = rec;
+  pledgeSaved.url = URL.createObjectURL(blob);
+  renderPledge();
+  return rec;
+}
+
+function pledgeInShow() { return S.segs.findIndex(g => g.pledge); }
+
+/* The pledge belongs straight after the open. Placed once, on insert — moving it
+   afterwards with the arrows is the producer's business, not something to undo. */
+function insertPledge(announce) {
+  if (!pledgeSaved || !pledgeSaved.blob) return false;
+  if (pledgeInShow() >= 0) return false;
+  const full = pledgeSaved.how === "video";
+  const seg = {
+    id: "p" + Date.now(), key: "extra", pledge: true,
+    kind: full ? "video" : undefined, imported: true,
+    blob: pledgeSaved.blob, url: pledgeSaved.url || URL.createObjectURL(pledgeSaved.blob),
+    dur: pledgeSaved.dur || 0,
+    direct: !full, shownKey: null, look: S.look, bgKey: S.bgKey,
+    cues: [], label: "Pledge of Allegiance", org: ""
+  };
+  const openAt = S.segs.findIndex(g => g.key === "open");
+  S.segs.splice(openAt >= 0 ? openAt + 1 : 0, 0, seg);
+  renderSegs(); renderRundown(); renderPledge();
+  if (announce)
+    toast("It is " + pledgeDayName() + ", so the Pledge of Allegiance is in today's show, " +
+      "right after the open.");
+  return true;
+}
+
+function removePledgeFromShow() {
+  const i = pledgeInShow();
+  if (i < 0) return;
+  S.segs.splice(i, 1);
+  renderSegs(); renderRundown(); renderPledge();
+}
+
+function renderPledge() {
+  const box = $("pledgeBox"); if (!box) return;
+  const have = !!(pledgeSaved && pledgeSaved.blob);
+  const inShow = pledgeInShow() >= 0;
+  const dayTxt = pledgeDayName();
+  const todayIs = isPledgeDay();
+
+  let state;
+  if (!have) state = '<span class="pl-todo">Nothing saved yet \u2014 record it once and it is kept.</span>';
+  else {
+    const when = pledgeSaved.saved ? new Date(pledgeSaved.saved) : null;
+    state = '<span class="pl-done">\u2713 Saved \u00b7 ' + fmtDur(pledgeSaved.dur || 0) +
+      (pledgeSaved.how === "video" ? " \u00b7 video" : " \u00b7 on camera") +
+      (when ? " \u00b7 " + when.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "") +
+      '</span>';
+  }
+
+  box.innerHTML =
+    '<div class="pl-state">' + state + '</div>' +
+    '<div class="pl-row"><span>RUNS</span><select id="pledgeDaySel">' +
+      PLEDGE_DAYS.map(d => '<option value="' + d[0] + '"' +
+        (String(d[0]) === String(pledgeDay()) ? " selected" : "") + '>' + d[1] + '</option>').join("") +
+    '</select></div>' +
+    '<div class="pl-a">' +
+      '<button data-p="rec">' + (have ? "Record again" : "Record the pledge") + '</button>' +
+      '<button data-p="file">Use a video</button>' +
+      (have ? '<button data-p="del">Delete</button>' : '') +
+    '</div>' +
+    '<div class="hint" style="margin-top:7px">' +
+      (!have
+        ? 'Record it once. From then on it is added to the show by itself every ' + dayTxt + '.'
+        : todayIs
+          ? (inShow
+              ? 'Today is ' + dayTxt + '. It is in the running order below, after the open. ' +
+                '<a href="#" data-p="drop">Leave it out today</a>.'
+              : 'Today is ' + dayTxt + ', but it is not in the show. ' +
+                '<a href="#" data-p="add">Put it in</a>.')
+          : 'Next on ' + dayTxt + '. ' +
+            (inShow ? 'It is in today\u2019s show because you added it. ' +
+                      '<a href="#" data-p="drop">Take it out</a>.'
+                    : '<a href="#" data-p="add">Add it to today anyway</a>.')) +
+    '</div>' +
+    '<input type="file" id="filePledge" accept="video/*" hidden>';
+
+  $("pledgeDaySel").onchange = function () {
+    store.set("pledgeDay", this.value);
+    renderPledge();
+    toast("The pledge will run every " + pledgeDayName() + ".");
+  };
+  box.querySelectorAll("[data-p]").forEach(b => b.onclick = ev => {
+    ev.preventDefault();
+    const a = b.dataset.p;
+    if (a === "rec") return armPledge();
+    if (a === "file") return $("filePledge").click();
+    if (a === "add") return insertPledge(false);
+    if (a === "drop") return removePledgeFromShow();
+    if (a === "del") {
+      if (!confirm("Delete the saved pledge? You would have to record it again.")) return;
+      dbDel("pledge").catch(() => {});
+      removePledgeFromShow();
+      pledgeSaved = null;
+      renderPledge();
+      toast("Saved pledge deleted.");
+    }
+  });
+  $("filePledge").onchange = function () { usePledgeVideo(this.files[0]); this.value = ""; };
+}
+
+function armPledge() {
+  S.armed = { key: "extra", pledge: true };
+  S.shownKey = null;
+  S.rolling = false; $("btnRoll").textContent = "Roll";
+  renderPledge(); renderSegs(); setTransport("idle");
+  toast("Ready to record the pledge. Press Record \u2014 it is saved for good once you stop.");
+}
+
+async function usePledgeVideo(f) {
+  if (!f) return;
+  if (!/^video\//.test(f.type)) return toast("That needs to be a video file.", true);
+  let dur = 0;
+  try { dur = await blobDuration(f); } catch (e) {}
+  if (!isFinite(dur) || dur <= 0) dur = 0;
+  try {
+    await savePledge(f, dur, "video", f.name);
+    removePledgeFromShow();
+    if (isPledgeDay()) insertPledge(false);
+    toast("Pledge saved \u2014 " + fmtDur(dur) + ", plays full frame. It will be in the show " +
+      "every " + pledgeDayName() + ".");
+  } catch (e) {
+    toast("That video could not be saved: " + (e.message || e), true);
+  }
+}
+
+/* ---------------------------------------------------------------
    SLIDE DECKS
    A deck is loaded once, as one file, and every page is turned into a picture
    here. Exporting slides one at a time was the thing worth avoiding, so this
@@ -2602,7 +2815,25 @@ function onRecStop(rec, chunks) {
       "Nothing was added to the rundown. Check the camera preview is live, then roll again.", true);
   }
   const onSlide = S.armed && S.armed.slide != null ? S.armed.slide : null;
+  const asPledge = !!(S.armed && S.armed.pledge);
   const key = S.armed ? S.armed.key : nextKey();
+  if (asPledge) {
+    /* Kept in the browser's database, not just in this page, so next Monday it is
+       already there. The one in the running order is replaced, not stacked. */
+    S.armed = null;
+    setTransport("none");
+    savePledge(blob, dur, "anchor", "").then(() => {
+      removePledgeFromShow();
+      insertPledge(false);
+      renderSegs(); renderRundown();
+      toast("Pledge saved \u2014 " + fmtDur(dur) + ". It will be in the show every " +
+        pledgeDayName() + " from now on.");
+    }).catch(e => {
+      toast("The pledge was recorded but could not be saved for next time: " +
+        (e.message || e), true);
+    });
+    return;
+  }
   if (onSlide != null) {
     /* One take per slide. Recording the same slide again replaces its take rather
        than stacking a second one in the running order. */
@@ -2623,12 +2854,17 @@ function onRecStop(rec, chunks) {
     return toast("Slide " + (onSlide + 1) + " recorded \u2014 " + fmtDur(dur) +
       ". Press Record on the next slide.");
   }
-  S.segs.push({
+  const made = {
     id: "s" + Date.now(), key: key, blob, url: URL.createObjectURL(blob), dur,
     direct: S.recDirect, shownKey: S.shownKey, look: S.look, bgKey: S.bgKey,
     cues: S.recCues.slice(),
     label: slotLabel(key), org: slotOrg(key)
-  });
+  };
+  /* The open opens the show. If the pledge was put in first, the open goes ahead
+     of it rather than landing behind it and having to be dragged back. */
+  const pAt = pledgeInShow();
+  if (key === "open" && pAt >= 0) S.segs.splice(pAt, 0, made);
+  else S.segs.push(made);
   S.armed = null;
   setTransport("none");
   renderSegs(); renderRundown();
@@ -3479,6 +3715,16 @@ function musicMode() {
   return b ? b.dataset.m : "rouser";
 }
 renderDeck();                      // so the panel explains itself before a deck is loaded
+renderPledge();
+
+/* On the chosen weekday the pledge is in the rundown before the desk is opened.
+   Nothing to remember, which is the point of it. */
+loadPledge().then(() => {
+  renderPledge();
+  const sel = $("pledgeWhen");
+  if (sel) sel.textContent = isPledgeDay() ? "today" : "every " + pledgeDayName();
+  if (isPledgeDay()) insertPledge(true);
+}).catch(() => {});
 $("btnDeck").onclick = () => $("fileDeck").click();
 $("fileDeck").onchange = function () { loadDeck(this.files[0]); this.value = ""; };
 $("deckClear").onclick = () => {
