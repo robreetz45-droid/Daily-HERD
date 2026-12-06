@@ -260,6 +260,14 @@ kbd{font-family:var(--mono);font-size:11px;background:#071310;border:1px solid v
 .sc-clip{margin-left:8px;padding:2px 7px;border-radius:4px;background:#123A2A;color:#8FE0B0;font-family:var(--mono);font-size:9px;letter-spacing:.06em}
 .bringin{margin-top:12px;padding:12px 14px;border:1px solid var(--line2);border-radius:var(--r);background:rgba(255,255,255,.012)}
 
+
+.hd.fold{cursor:pointer;user-select:none;display:flex;align-items:center;gap:7px}
+.hd.fold:hover{color:var(--shine)}
+.hd.fold .caret{width:0;height:0;border-left:5px solid currentColor;border-top:4px solid transparent;border-bottom:4px solid transparent;transition:transform .12s ease;flex:0 0 auto}
+.hd.fold[aria-expanded=true] .caret{transform:rotate(90deg)}
+.hd.fold .n{margin-left:auto}
+.flagrow{display:grid;grid-template-columns:72px 1fr;gap:9px;align-items:center;margin:9px 0 2px}
+.flagthumb{width:72px;aspect-ratio:16/9;object-fit:contain;background:#07170F;border:1px solid var(--line2);border-radius:5px;display:block}
 .pl-state{font-family:var(--mono);font-size:10px;letter-spacing:.05em;margin-bottom:8px}
 .pl-done{color:var(--shine)}
 .pl-todo{color:var(--mist-dim)}
@@ -347,15 +355,24 @@ kbd{font-family:var(--mono);font-size:11px;background:#071310;border:1px solid v
       <button class="btn sm" id="btnAddStory">Add story</button>
       <button class="btn sm" id="btnBuild">Build script</button>
     </div>
-    <div class="hd">The pledge <span class="n" id="pledgeWhen"></span></div>
-    <div class="deck" id="pledgeBox" style="display:block;border-bottom:0"></div>
-    <div class="hd">Slides <span class="n" id="deckState"></span></div>
-    <div class="deck" style="border-bottom:0">
-      <button class="btn sm" id="btnDeck">Load a slide deck</button>
-      <button class="btn sm" id="deckClear" style="display:none">Clear</button>
-      <input type="file" id="fileDeck" accept="application/pdf,.pdf" hidden>
+    <div class="hd fold" id="foldPledge" role="button" tabindex="0" aria-expanded="false"
+         aria-controls="pledgeWrap"><i class="caret"></i>The pledge
+      <span class="n" id="pledgeWhen"></span></div>
+    <div id="pledgeWrap" hidden>
+      <div class="deck" id="pledgeBox" style="display:block;border-bottom:0"></div>
     </div>
-    <div class="scroll" id="deckList" style="flex:0 1 auto;max-height:30vh"></div>
+
+    <div class="hd fold" id="foldDeck" role="button" tabindex="0" aria-expanded="false"
+         aria-controls="deckWrap"><i class="caret"></i>Slides
+      <span class="n" id="deckState"></span></div>
+    <div id="deckWrap" hidden>
+      <div class="deck" style="border-bottom:0">
+        <button class="btn sm" id="btnDeck">Load a slide deck</button>
+        <button class="btn sm" id="deckClear" style="display:none">Clear</button>
+        <input type="file" id="fileDeck" accept="application/pdf,.pdf" hidden>
+      </div>
+      <div class="scroll" id="deckList" style="max-height:30vh"></div>
+    </div>
     <div class="hd">Segments <span class="n" id="segTot">0 recorded</span></div>
     <div class="scroll seglist" id="segList"></div>
   </section>
@@ -712,7 +729,7 @@ function fileExt() {
   return f ? f[2] : "webm";
 }
 
-const BUILD = "2026-12-04a";   /* shown in the tally bar and printed at the top of
+const BUILD = "2026-12-06a";   /* shown in the tally bar and printed at the top of
    every assembly log, so which file the browser actually loaded is never a guess */
 const ovCache = new Map();      // rendered overlays, keyed by what they depend on
 const HAS_GAS = (typeof google !== "undefined" && google.script && google.script.run);
@@ -1819,6 +1836,10 @@ const CORNERS = [["br", "Bottom right"], ["bl", "Bottom left"],
                  ["tr", "Top right"], ["tl", "Top left"], ["none", "No camera"]];
 function segLook(seg) {
   if (seg && seg.kind === "slide") return "slide";
+  /* A flag only changes the framing if it is actually there to draw. If it failed
+     to load, the pledge falls back to the usual framing rather than holding up the
+     whole show over a picture. */
+  if (seg && seg.useFlag && flagImg && flagImg.complete && flagImg.naturalWidth) return "slide";
   return S.look || "window";
 }
 function storyImg(item) {
@@ -1896,6 +1917,29 @@ function drawBug(x) {
   try { x.letterSpacing = "0px"; } catch (e) {}
 }
 
+/* Two standing sections that are mostly out of the way. Each remembers whether it
+   was left open, so the desk comes back the way it was left. */
+function setFold(head, body, open) {
+  head.setAttribute("aria-expanded", open ? "true" : "false");
+  body.hidden = !open;
+  store.set("fold:" + head.id, open ? "1" : "0");
+}
+function wireFold(headId, bodyId, openByDefault) {
+  const head = $(headId), body = $(bodyId);
+  if (!head || !body) return;
+  const saved = store.get("fold:" + headId, openByDefault ? "1" : "0");
+  setFold(head, body, saved === "1");
+  const flip = () => setFold(head, body, body.hidden);
+  head.onclick = flip;
+  head.onkeydown = e => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); }
+  };
+}
+function openFold(headId) {
+  const head = $(headId);
+  if (head && head.getAttribute("aria-expanded") !== "true") head.click();
+}
+
 /* ---------------------------------------------------------------
    THE PLEDGE
    Minnesota asks for the Pledge of Allegiance once a week, which is a poor thing
@@ -1953,13 +1997,71 @@ function isPledgeDay(when) {
 
 /* Keep the saved pledge once, so the panel and the auto-insert share one copy. */
 let pledgeSaved = null;
+let flagImg = null;            // decoded, ready to draw behind the pledge
+
+/* The big picture behind a take: a slide for a deck take, the flag for the pledge.
+   One accessor so the layout does not care which it is. */
+function bigImgFor(seg) {
+  if (!seg) return null;
+  if (seg.useFlag) return flagImg;
+  if (seg.kind === "slide") return slideImg(seg.slideIdx);
+  return null;
+}
+function flagCorner() { return store.get("flagCorner", "br"); }
 
 async function loadPledge() {
   try { pledgeSaved = await dbGet("pledge"); }
   catch (e) { pledgeSaved = null; }
   if (pledgeSaved && pledgeSaved.blob && !pledgeSaved.url)
     pledgeSaved.url = URL.createObjectURL(pledgeSaved.blob);
+  if (pledgeSaved && pledgeSaved.flag) {
+    pledgeSaved.flagUrl = URL.createObjectURL(pledgeSaved.flag);
+    flagImg = new Image();
+    flagImg.src = pledgeSaved.flagUrl;
+    await decoded(flagImg);
+  } else flagImg = null;
   return pledgeSaved;
+}
+
+async function saveFlag(file) {
+  if (!file) return;
+  if (!/^image\//.test(file.type)) return toast("That needs to be an image file.", true);
+  const rec = pledgeSaved || { blob: null, dur: 0, how: "anchor", saved: new Date().toISOString() };
+  rec.flag = new Blob([await file.arrayBuffer()], { type: file.type || "image/png" });
+  try { await dbPut("pledge", rec); }
+  catch (e) { return toast("That image could not be saved: " + (e.message || e), true); }
+  pledgeSaved = rec;
+  if (rec.url == null && rec.blob) pledgeSaved.url = URL.createObjectURL(rec.blob);
+  pledgeSaved.flagUrl = URL.createObjectURL(file);
+  flagImg = new Image();
+  flagImg.src = pledgeSaved.flagUrl;
+  await decoded(flagImg);
+  refreshPledgeSeg();
+  renderPledge();
+  toast("Flag saved. The pledge now plays with the flag filling the screen.");
+}
+
+async function dropFlag() {
+  if (!pledgeSaved) return;
+  delete pledgeSaved.flag;
+  try { await dbPut("pledge", pledgeSaved); } catch (e) {}
+  flagImg = null;
+  refreshPledgeSeg();
+  renderPledge();
+  toast("Flag removed. The pledge goes back to the usual framing.");
+}
+
+/* A pledge already sitting in the running order has to pick up a change to the
+   flag or its corner, and have its prepared copy thrown away. */
+function refreshPledgeSeg() {
+  const i = pledgeInShow();
+  if (i < 0) return;
+  const g = S.segs[i];
+  if (g.kind === "video") return;            // a loaded clip fills the frame itself
+  g.useFlag = !!(pledgeSaved && pledgeSaved.flag);
+  g.camCorner = flagCorner();
+  g.normBlob = null; g.normKey = null;
+  renderSegs();
 }
 
 async function savePledge(blob, dur, how, name) {
@@ -1985,6 +2087,7 @@ function insertPledge(announce) {
     kind: full ? "video" : undefined, imported: true,
     blob: pledgeSaved.blob, url: pledgeSaved.url || URL.createObjectURL(pledgeSaved.blob),
     dur: pledgeSaved.dur || 0,
+    useFlag: !full && !!pledgeSaved.flag, camCorner: flagCorner(),
     direct: !full, shownKey: null, look: S.look, bgKey: S.bgKey,
     cues: [], label: "Pledge of Allegiance", org: ""
   };
@@ -2007,6 +2110,7 @@ function removePledgeFromShow() {
 function renderPledge() {
   const box = $("pledgeBox"); if (!box) return;
   const have = !!(pledgeSaved && pledgeSaved.blob);
+  const hasFlag = !!(pledgeSaved && pledgeSaved.flag && pledgeSaved.flagUrl);
   const inShow = pledgeInShow() >= 0;
   const dayTxt = pledgeDayName();
   const todayIs = isPledgeDay();
@@ -2032,6 +2136,35 @@ function renderPledge() {
       '<button data-p="file">Use a video</button>' +
       (have ? '<button data-p="del">Delete</button>' : '') +
     '</div>' +
+    /* A flag turns the pledge into the presenter layout: the flag fills the screen
+       and the camera sits in a corner, or is left out entirely. It does not apply
+       to a loaded video, which already fills the frame on its own. */
+    (pledgeSaved && pledgeSaved.how === "video"
+      ? '<div class="hint" style="margin-top:9px;border-top:1px solid var(--line2);padding-top:9px">' +
+        'Your pledge is a video, so it already fills the screen. A flag image applies only ' +
+        'to a pledge recorded on camera.</div>'
+      : '<div style="margin-top:9px;border-top:1px solid var(--line2);padding-top:9px">' +
+        (hasFlag
+          ? '<div class="flagrow">' +
+              '<img class="flagthumb" src="' + pledgeSaved.flagUrl + '" alt="Flag">' +
+              '<div>' +
+                '<div class="pl-row" style="margin-bottom:6px"><span>CAMERA</span>' +
+                  '<select id="flagCornerSel">' +
+                    CORNERS.map(c => '<option value="' + c[0] + '"' +
+                      (flagCorner() === c[0] ? " selected" : "") + '>' + c[1] + '</option>').join("") +
+                  '</select></div>' +
+                '<div class="pl-a">' +
+                  '<button data-p="flagswap">Replace</button>' +
+                  '<button data-p="flagdrop">Remove</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="hint" style="margin-top:6px">The flag fills the screen and you appear ' +
+            'in the corner. Choose <b>No camera</b> for the flag alone with your voice.</div>'
+          : '<div class="pl-a"><button data-p="flagadd">Add a flag image</button></div>' +
+            '<div class="hint" style="margin-top:6px">Optional. With a flag, the pledge plays ' +
+            'with the flag filling the screen and you in a corner.</div>') +
+        '</div>') +
     '<div class="hint" style="margin-top:7px">' +
       (!have
         ? 'Record it once. From then on it is added to the show by itself every ' + dayTxt + '.'
@@ -2046,7 +2179,8 @@ function renderPledge() {
                       '<a href="#" data-p="drop">Take it out</a>.'
                     : '<a href="#" data-p="add">Add it to today anyway</a>.')) +
     '</div>' +
-    '<input type="file" id="filePledge" accept="video/*" hidden>';
+    '<input type="file" id="filePledge" accept="video/*" hidden>' +
+    '<input type="file" id="fileFlag" accept="image/*" hidden>';
 
   $("pledgeDaySel").onchange = function () {
     store.set("pledgeDay", this.value);
@@ -2058,6 +2192,11 @@ function renderPledge() {
     const a = b.dataset.p;
     if (a === "rec") return armPledge();
     if (a === "file") return $("filePledge").click();
+    if (a === "flagadd" || a === "flagswap") return $("fileFlag").click();
+    if (a === "flagdrop") {
+      if (!confirm("Remove the flag image from the pledge?")) return;
+      return dropFlag();
+    }
     if (a === "add") return insertPledge(false);
     if (a === "drop") return removePledgeFromShow();
     if (a === "del") {
@@ -2070,6 +2209,15 @@ function renderPledge() {
     }
   });
   $("filePledge").onchange = function () { usePledgeVideo(this.files[0]); this.value = ""; };
+  $("fileFlag").onchange = function () { saveFlag(this.files[0]); this.value = ""; };
+  const fc = $("flagCornerSel");
+  if (fc) fc.onchange = function () {
+    store.set("flagCorner", this.value);
+    refreshPledgeSeg();
+    toast(this.value === "none"
+      ? "The pledge will show the flag alone, with your voice."
+      : "Camera moved to the " + (CORNERS.find(c => c[0] === this.value) || ["", ""])[1].toLowerCase() + ".");
+  };
 }
 
 function armPledge() {
@@ -2087,7 +2235,8 @@ async function usePledgeVideo(f) {
   try { dur = await blobDuration(f); } catch (e) {}
   if (!isFinite(dur) || dur <= 0) dur = 0;
   try {
-    await savePledge(f, dur, "video", f.name);
+    const plain = new Blob([await f.arrayBuffer()], { type: f.type || "video/mp4" });
+    await savePledge(plain, dur, "video", f.name);
     removePledgeFromShow();
     if (isPledgeDay()) insertPledge(false);
     toast("Pledge saved \u2014 " + fmtDur(dur) + ", plays full frame. It will be in the show " +
@@ -2335,19 +2484,24 @@ function drawTitleCard(x, R) {
    recording, or the one belonging to the take being played back. */
 function liveSlideIdx() {
   if (S.armed && S.armed.slide != null) return S.armed.slide;
+  if (S.armed && S.armed.pledge && flagImg) return "flag";
   return null;
+}
+function liveBigImg() {
+  const i = liveSlideIdx();
+  return i === "flag" ? flagImg : slideImg(i);
 }
 
 function drawSlideFrame(x) {
   const i = liveSlideIdx();
   paintBackdrop(x, S.bgKey);
-  const sl = slideImg(i);
+  const sl = liveBigImg();
   if (sl && sl.complete && sl.naturalWidth) {
     const k = Math.min(OUT_W / sl.naturalWidth, OUT_H / sl.naturalHeight);
     const w = sl.naturalWidth * k, h = sl.naturalHeight * k;
     x.drawImage(sl, (OUT_W - w) / 2, (OUT_H - h) / 2, w, h);
   }
-  const corner = slideCorner(i);
+  const corner = (i === "flag") ? flagCorner() : slideCorner(i);
   if (corner === "none") return;
   const R = slideCamRect(corner);
   x.save(); x.shadowColor = "rgba(0,0,0,.55)"; x.shadowBlur = 30; x.shadowOffsetY = 10;
@@ -3716,6 +3870,8 @@ function musicMode() {
 }
 renderDeck();                      // so the panel explains itself before a deck is loaded
 renderPledge();
+wireFold("foldPledge", "pledgeWrap", false);
+wireFold("foldDeck", "deckWrap", false);
 
 /* On the chosen weekday the pledge is in the rundown before the desk is opened.
    Nothing to remember, which is the point of it. */
@@ -4488,6 +4644,7 @@ function segKey(seg) {
   const a = adjOf(it);
   return [normSpec(), seg.kind || "take", seg.flip ? "flip" : "",
           seg.kind === "slide" ? "sl" + seg.slideIdx + (seg.camCorner || "br") : "",
+          seg.useFlag ? "flag" + (seg.camCorner || "br") : "",
           S.look, S.bgKey, seg.shownKey,
           it && it.image ? it.image.length : -1,
           st.title, st.sub, a.fit, a.y, a.z,
@@ -4542,7 +4699,7 @@ async function overlayPNG(shownKey, look, bgKey, seg) {
     if (i0 != null && S.items[i0]) await readyImg(S.items[i0]);
     await decoded(bgImgs[bgKey || S.bgKey]);
     await decoded(bugImg); await decoded(openLogo);
-    if (look === "slide") await decoded(slideImg(seg && seg.slideIdx));
+    if (look === "slide") await decoded(bigImgFor(seg));
   }
   const c = document.createElement("canvas");
   c.width = canW(); c.height = canH();
@@ -4557,7 +4714,7 @@ async function overlayPNG(shownKey, look, bgKey, seg) {
        with a figure near the edge must not lose it — and the camera is cut out of
        one corner so the presenter shows through. */
     paintBackdrop(x, bgKey || S.bgKey);
-    const sl = slideImg(seg && seg.slideIdx);
+    const sl = bigImgFor(seg);
     if (sl && sl.complete && sl.naturalWidth) {
       const k = Math.min(OUT_W / sl.naturalWidth, OUT_H / sl.naturalHeight);
       const w = sl.naturalWidth * k, h = sl.naturalHeight * k;
@@ -4613,8 +4770,9 @@ async function overlayPNG(shownKey, look, bgKey, seg) {
        the slide never drew, and the show would be a camera on a blank screen. */
     const mid = x.getImageData(Math.round(c.width * 0.5), Math.round(c.height * 0.12), 1, 1).data;
     if (mid[3] < 250)
-      throw new Error("Slide " + (((seg && seg.slideIdx) || 0) + 1) + " did not render, so that " +
-        "segment would have come out blank. Nothing was assembled \u2014 load the deck again.");
+      throw new Error((seg && seg.useFlag ? "The flag behind the pledge"
+        : "Slide " + (((seg && seg.slideIdx) || 0) + 1)) + " did not render, so that segment " +
+        "would have come out blank. Nothing was assembled.");
   }
   if (look === "window") {
     const sx = Math.round(20 / OUT_W * c.width);
