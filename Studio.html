@@ -729,7 +729,7 @@ function fileExt() {
   return f ? f[2] : "webm";
 }
 
-const BUILD = "2026-12-06a";   /* shown in the tally bar and printed at the top of
+const BUILD = "2026-12-07a";   /* shown in the tally bar and printed at the top of
    every assembly log, so which file the browser actually loaded is never a guess */
 const ovCache = new Map();      // rendered overlays, keyed by what they depend on
 const HAS_GAS = (typeof google !== "undefined" && google.script && google.script.run);
@@ -2065,11 +2065,17 @@ function refreshPledgeSeg() {
 }
 
 async function savePledge(blob, dur, how, name) {
+  /* Carry the flag across. This built a fresh record and dropped it, so recording
+     the pledge quietly deleted the flag that had just been added — the show then
+     fell back to the ordinary framing and ignored the chosen camera corner too. */
+  const prev = pledgeSaved || {};
   const rec = { blob: blob, dur: dur, how: how || "anchor",
                 name: name || "", saved: new Date().toISOString() };
+  if (prev.flag) rec.flag = prev.flag;
   await dbPut("pledge", rec);
   pledgeSaved = rec;
   pledgeSaved.url = URL.createObjectURL(blob);
+  if (prev.flagUrl) pledgeSaved.flagUrl = prev.flagUrl;
   renderPledge();
   return rec;
 }
