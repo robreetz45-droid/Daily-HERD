@@ -483,6 +483,14 @@ kbd{font-family:var(--mono);font-size:11px;background:#071310;border:1px solid v
             </div>
             <p class="note"><b>Window</b> puts the camera in a framed panel on the brand background — no matte, so no wavy edge, ever. <b>Cutout</b> removes the room. <b>Blur</b> keeps your room but throws it out of focus, which hides matte errors far better than a hard cut.</p>
           </div>
+          <div class="field"><label>Remove the room</label>
+            <div class="seg" id="segWipe">
+              <button data-w="off" aria-pressed="true">Off</button>
+              <button data-w="logo" aria-pressed="false">MV logo behind</button>
+              <button data-w="plain" aria-pressed="false">Backdrop only</button>
+            </div>
+            <p class="note">This is the one VEED did. It runs <b>at assembly</b>, not while you record — so it has all the time it needs to cut a clean edge and hold it steady from frame to frame, instead of guessing in a thirtieth of a second. Your room comes out, the brand backdrop goes in, and with <b>MV logo behind</b> the mark sits behind your shoulder. Everything else — the frame, the banner, the story pictures, slides, inserted clips — is untouched. It adds roughly a minute of processing per minute of anchor footage, so leave it <b>Off</b> on a day you are in a hurry.</p>
+          </div>
           <div id="matteBox">
           <div class="field"><label>Cutout method</label>
             <div class="seg" id="segMode">
@@ -729,7 +737,7 @@ function fileExt() {
   return f ? f[2] : "webm";
 }
 
-const BUILD = "2026-12-07a";   /* shown in the tally bar and printed at the top of
+const BUILD = "2026-12-12a";   /* shown in the tally bar and printed at the top of
    every assembly log, so which file the browser actually loaded is never a guess */
 const ovCache = new Map();      // rendered overlays, keyed by what they depend on
 const HAS_GAS = (typeof google !== "undefined" && google.script && google.script.run);
@@ -754,6 +762,7 @@ const S = {
   segs: [], armed: null, cd: 0, cdT0: 0, paused: false, pausedAt: 0, pausedTotal: 0, discard: false,
   stream: null, audioStream: null,
   mode: "off", look: "window", bgKey: "green", anchor: "right",
+  wipe: "off",          // assembly-time background removal: off | logo | plain
   autoInv: false, invSum: 0, invN: 0, invDone: false, maskOK: false, shownKey: "open",
   mirror: true, measured: false, shellH: 360, maxScroll: null, nowWord: null, lastSeg: 0, maskReady: false,
   segmenter: null, aiReady: false, plate: null,
@@ -1580,6 +1589,14 @@ function setLook(l) {
 document.querySelectorAll("#segLook button").forEach(b => b.onclick = () => setLook(b.dataset.l));
 $("smo").oninput = () => $("smoV").textContent = $("smo").value;
 $("wrap").oninput = () => $("wrapV").textContent = $("wrap").value;
+document.querySelectorAll("#segWipe button").forEach(b => b.onclick = () => {
+  if (S.wipe !== b.dataset.w) {
+    /* every clip already prepared was built against the old setting */
+    S.segs.forEach(g => { g.normBlob = null; g.normKey = null; });
+  }
+  S.wipe = b.dataset.w;
+  document.querySelectorAll("#segWipe button").forEach(x => x.setAttribute("aria-pressed", x === b));
+});
 document.querySelectorAll("#segBg button").forEach(b => b.onclick = () => {
   if (S.bgKey !== b.dataset.b) {
     S.segs.forEach(g => { g.normBlob = null; g.normKey = null; });
@@ -4463,6 +4480,273 @@ function blobDuration(blob) {
    under any real take. A file picked from disk is a different matter: a short, flat
    clip can compress to a few kilobytes and still be perfectly good video. */
 function minBytes(seg) { return seg && seg.imported ? 1024 : 50000; }
+/* ============================================================
+   REMOVING THE ROOM
+
+   VEED did this after the fact, and that is the right place for it. A live
+   matte has one thirtieth of a second per frame, so it guesses, and the guess
+   changes every frame — which is the shimmering edge that made every attempt at
+   this look cheap. At assembly nobody is watching, so each frame gets a proper
+   pass, the edge is shaped deliberately, and a little of the previous frame's
+   matte is carried forward to hold it still.
+
+   What comes out is an ordinary video file of the anchor standing on the brand
+   backdrop. It is handed to the existing compositing step in place of the raw
+   take, so the frame, the banner, the story pictures, slides and inserted clips
+   all behave exactly as they did before. Nothing downstream knows this ran.
+
+   If any part of it fails the take is used untouched and the show still
+   assembles. Background removal is never allowed to cost you the broadcast.
+   ============================================================ */
+
+let segModel = null, segLoading = null;
+
+/* The model is served from the repo beside the video engine, for the same
+   reason: a school network is not something to depend on at 7:40 in the morning. */
+function segEngine() {
+  if (segModel) return Promise.resolve(segModel);
+  if (segLoading) return segLoading;
+  segLoading = (async () => {
+    if (!window.SelfieSegmentation) {
+      await new Promise((ok, no) => {
+        const s = document.createElement("script");
+        s.src = "./seg/selfie_segmentation.js?b=" + BUILD;
+        s.onload = ok;
+        s.onerror = () => no(new Error("the background remover is not installed — " +
+          "upload the seg folder to the repo next to Studio.html"));
+        document.head.appendChild(s);
+      });
+    }
+    if (!window.SelfieSegmentation)
+      throw new Error("the background remover did not start");
+    const m = new window.SelfieSegmentation({ locateFile: f => "./seg/" + f });
+    m.setOptions({ modelSelection: 1 });   // the landscape model, built for webcam framing
+    await m.initialize();
+    segModel = m;
+    return m;
+  })();
+  try { return segLoading; } catch (e) { segLoading = null; throw e; }
+}
+
+/* One frame in, the silhouette out. The model answers through a callback, so
+   each call is awaited in turn — overlapping frames would pair a matte with the
+   wrong picture. */
+function segOneFrame(model, source) {
+  return new Promise((ok, no) => {
+    let done = false;
+    model.onResults(r => { if (!done) { done = true; ok(r.segmentationMask); } });
+    const guard = setTimeout(() => {
+      if (!done) { done = true; no(new Error("the background remover stopped responding")); }
+    }, 20000);
+    model.send({ image: source }).then(() => clearTimeout(guard))
+      .catch(e => { clearTimeout(guard); if (!done) { done = true; no(e); } });
+  });
+}
+
+function scratchCanvas(W, H) {
+  const c = document.createElement("canvas"); c.width = W; c.height = H; return c;
+}
+
+/* The model hands back a probability per pixel. Taken raw it leaves a pale rim
+   of the old room around the shoulders and hair. Moving the ramp inward removes
+   the rim; blurring it afterwards stops the edge reading as a paper cut-out. */
+const WIPE = { lo: 0.42, hi: 0.62, feather: 2, carry: 0.35 };
+
+function shapeMatte(src, W, H, sc) {
+  const x = sc.mask.getContext("2d", { willReadFrequently: true });
+  x.clearRect(0, 0, W, H);
+  x.drawImage(src, 0, 0, W, H);
+  const d = x.getImageData(0, 0, W, H), p = d.data;
+  const span = Math.max(0.001, WIPE.hi - WIPE.lo);
+  for (let i = 0; i < p.length; i += 4) {
+    let a = (p[i] / 255 - WIPE.lo) / span;      // the probability is in the red channel
+    a = a < 0 ? 0 : a > 1 ? 1 : a;
+    p[i] = p[i + 1] = p[i + 2] = 255;
+    p[i + 3] = (a * 255) | 0;
+  }
+  x.putImageData(d, 0, 0);
+  if (WIPE.feather <= 0) return sc.mask;
+  const bx = sc.soft.getContext("2d");
+  bx.clearRect(0, 0, W, H);
+  bx.filter = "blur(" + WIPE.feather + "px)";
+  bx.drawImage(sc.mask, 0, 0);
+  bx.filter = "none";
+  return sc.soft;
+}
+
+/* Segmenting each frame on its own makes the outline shimmer, which reads as
+   cheap even when every single frame is correct. Carrying a little of the last
+   frame's matte forward settles it without smearing real movement. */
+function holdMatte(mask, W, H, sc) {
+  const ox = sc.blend.getContext("2d");
+  ox.clearRect(0, 0, W, H);
+  ox.globalAlpha = 1; ox.drawImage(mask, 0, 0);
+  if (sc.hasPrev && WIPE.carry > 0) {
+    ox.globalAlpha = WIPE.carry; ox.drawImage(sc.prev, 0, 0); ox.globalAlpha = 1;
+  }
+  const px = sc.prev.getContext("2d");
+  px.clearRect(0, 0, W, H); px.drawImage(sc.blend, 0, 0);
+  sc.hasPrev = true;
+  return sc.blend;
+}
+
+/* What goes in the room's place: the show's own backdrop, with the MV mark set
+   behind the shoulder when it is wanted. Drawn once and reused for every frame. */
+function wipeBackdrop(W, H) {
+  const c = scratchCanvas(W, H), x = c.getContext("2d");
+  const plate = bgImgs[S.bgKey];
+  if (plate && plate.complete && plate.naturalWidth) {
+    const k = Math.max(W / plate.naturalWidth, H / plate.naturalHeight);
+    x.drawImage(plate, (W - plate.naturalWidth * k) / 2, (H - plate.naturalHeight * k) / 2,
+      plate.naturalWidth * k, plate.naturalHeight * k);
+  } else {
+    const g = x.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#0E4A2E"); g.addColorStop(1, "#06281A");
+    x.fillStyle = g; x.fillRect(0, 0, W, H);
+  }
+  if (S.wipe === "logo" && openLogo.complete && openLogo.naturalWidth) {
+    const lw = openLogo.naturalWidth, lh = openLogo.naturalHeight;
+    const k = Math.min(W * 0.5 / lw, H * 0.5 / lh);
+    x.globalAlpha = 0.8;
+    x.drawImage(openLogo, (W - lw * k) / 2, (H - lh * k) / 2.15, lw * k, lh * k);
+    x.globalAlpha = 1;
+  }
+  return c;
+}
+
+function canvasToBytes(c) {
+  return new Promise(ok => c.toBlob(b => {
+    const r = new FileReader();
+    r.onload = () => ok(new Uint8Array(r.result));
+    r.readAsArrayBuffer(b);
+  }, "image/jpeg", 0.92));
+}
+
+/* Walk the take frame by frame and write a matted copy into the engine.
+
+   Frames are reached by seeking rather than by playing: playing drops whatever
+   the segmenter cannot keep up with, and a dropped frame here is a visible
+   stutter in the finished show. Seeking is slower and exact, which is the right
+   trade for something nobody is watching while it runs.
+
+   Frames go out in batches. Holding a whole show's worth of stills in the
+   engine's memory at once is how the long assemblies used to die; a batch at a
+   time keeps it to a few tens of megabytes however long the take is. */
+const WIPE_BATCH = 300;                        // ten seconds at a time
+
+async function matteTake(ff, seg, srcName, cleanup) {
+  const t0 = performance.now();
+  const model = await segEngine();
+
+  /* Read the take back out of the engine rather than touching seg.blob again.
+     Reading a recording twice is exactly what used to come back empty. */
+  const bytes = await ff.readFile(srcName);
+  const video = document.createElement("video");
+  video.muted = true; video.playsInline = true; video.preload = "auto";
+  const url = URL.createObjectURL(new Blob([bytes.buffer],
+    { type: seg.blob && seg.blob.type || "video/webm" }));
+  video.src = url;
+  try {
+    await new Promise((ok, no) => {
+      video.onloadedmetadata = ok;
+      video.onerror = () => no(new Error("the take would not open for background removal"));
+      setTimeout(() => no(new Error("the take took too long to open")), 30000);
+    });
+
+    const dur = seg.realDur;
+    const W = video.videoWidth || 1280, H = video.videoHeight || 720;
+    const total = Math.max(1, Math.round(dur * OPEN_FPS));
+    plog("   removing the room — " + total + " frames at " + W + "×" + H + "…");
+
+    const sc = { mask: scratchCanvas(W, H), soft: scratchCanvas(W, H),
+                 prev: scratchCanvas(W, H), blend: scratchCanvas(W, H), hasPrev: false };
+    const plate = wipeBackdrop(W, H);
+    const cut = scratchCanvas(W, H), cutX = cut.getContext("2d");
+    const out = scratchCanvas(W, H), outX = out.getContext("2d");
+
+    const parts = [];
+    let written = 0, inBatch = 0, batch = 0;
+
+    const closeBatch = async () => {
+      if (!inBatch) return;
+      const part = "wp_" + seg.id + "_" + batch + ".mp4";
+      await runStep(ff, ["-framerate", String(OPEN_FPS), "-i", "wf_%05d.jpg",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-color_range", "tv", "-colorspace", "bt709",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-y", part],
+        "encoding the matted frames", 10);
+      parts.push(part); cleanup.push(part);
+      for (let k = 0; k < inBatch; k++) {
+        try { await ff.deleteFile("wf_" + String(k).padStart(5, "0") + ".jpg"); } catch (e) {}
+      }
+      inBatch = 0; batch++;
+    };
+
+    for (let i = 0; i < total; i++) {
+      const t = Math.min(Math.max(0, dur - 0.0001), i / OPEN_FPS);
+      await new Promise((ok, no) => {
+        let settled = false;
+        const done = () => { if (!settled) { settled = true; ok(); } };
+        video.onseeked = done;
+        video.onerror = () => { if (!settled) { settled = true; no(new Error("seek failed")); } };
+        setTimeout(done, 4000);              // one awkward frame never stalls a show
+        video.currentTime = t;
+      });
+
+      const raw = await segOneFrame(model, video);
+      const held = holdMatte(shapeMatte(raw, W, H, sc), W, H, sc);
+
+      cutX.globalCompositeOperation = "source-over";
+      cutX.clearRect(0, 0, W, H);
+      cutX.drawImage(held, 0, 0, W, H);        // transparent canvas: alpha comes from the matte
+      cutX.globalCompositeOperation = "source-in";
+      cutX.drawImage(video, 0, 0, W, H);
+      cutX.globalCompositeOperation = "source-over";
+
+      outX.clearRect(0, 0, W, H);
+      outX.drawImage(plate, 0, 0);
+      outX.drawImage(cut, 0, 0);
+
+      await ff.writeFile("wf_" + String(inBatch).padStart(5, "0") + ".jpg",
+        await canvasToBytes(out));
+      inBatch++; written++;
+      if (inBatch >= WIPE_BATCH) await closeBatch();
+      if (written % 60 === 0 || written === total)
+        plog("     " + written + " / " + total + " frames");
+    }
+    await closeBatch();
+    if (!parts.length) throw new Error("no frames came out of the background remover");
+
+    /* Join the batches, then put the original sound back. The parts came out of
+       one encoder with one set of flags, so they join without re-encoding. */
+    let silent = parts[0];
+    if (parts.length > 1) {
+      const list = "wl_" + seg.id + ".txt";
+      await ff.writeFile(list, new TextEncoder()
+        .encode(parts.map(p => "file '" + p + "'").join("\n") + "\n"));
+      cleanup.push(list);
+      silent = "wj_" + seg.id + ".mp4";
+      await runStep(ff, ["-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-y", silent],
+        "joining the matted frames", 8);
+      cleanup.push(silent);
+    }
+
+    /* Matroska so the original sound can be carried across untouched, whatever
+       the browser recorded it as. Compositing encodes the audio once, at the
+       end, exactly as it does for a take that was never matted — re-encoding it
+       here as well would be a second generation of loss for nothing. */
+    const out2 = "wm_" + seg.id + ".mkv";
+    await runStep(ff, ["-i", silent, "-i", srcName,
+      "-map", "0:v:0", "-map", "1:a:0?", "-c", "copy", "-shortest", "-y", out2],
+      "putting the sound back", 8);
+    cleanup.push(out2);
+    plog("   room removed in " + Math.round((performance.now() - t0) / 1000) + "s");
+    return out2;
+  } finally {
+    try { URL.revokeObjectURL(url); } catch (e) {}
+  }
+}
+
 async function prepareSegment(seg) {
   const ff = await ffLoad();
   const outName = "n_out_" + seg.id + ".mp4";
@@ -4618,12 +4902,30 @@ async function prepareSegment(seg) {
   }
 
   const build = seg.kind === "video" ? fullFrame : seg.direct ? composite : plainEncode;
+
+  /* The room comes out before anything else happens to the picture. The result
+     is an ordinary video, so compositing then runs exactly as it always has —
+     same frame, same banner, same story picture. An inserted clip is somebody
+     else's footage and is left alone. */
+  let source = inName;
+  if (S.wipe !== "off" && seg.direct && seg.kind !== "video" && seg.camCorner !== "none") {
+    try {
+      source = await matteTake(ff, seg, inName, cleanup);
+    } catch (e) {
+      /* A failed matte must never cost him the broadcast. */
+      plog("   background removal did not run (" + (e && e.message || e) +
+           ") — keeping the room on this one");
+      toast("Background removal skipped on “" + seg.label + "” — the take is fine.", true);
+      source = inName;
+    }
+  }
+
   let useDur;
   try {
-    useDur = await build(inName);
+    useDur = await build(source);
   } catch (first) {
     plog("   (first attempt failed: " + (first && first.message || first) + ")");
-    useDur = await build(await repair(inName));      // one repair, then give up honestly
+    useDur = await build(await repair(source));      // one repair, then give up honestly
   }
 
   const data = await ff.readFile(outName);
@@ -4651,7 +4953,7 @@ function segKey(seg) {
   return [normSpec(), seg.kind || "take", seg.flip ? "flip" : "",
           seg.kind === "slide" ? "sl" + seg.slideIdx + (seg.camCorner || "br") : "",
           seg.useFlag ? "flag" + (seg.camCorner || "br") : "",
-          S.look, S.bgKey, seg.shownKey,
+          S.look, S.bgKey, "w:" + S.wipe, seg.shownKey,
           it && it.image ? it.image.length : -1,
           st.title, st.sub, a.fit, a.y, a.z,
           $("gImg").checked ? 1 : 0, $("gLower").checked ? 1 : 0,
@@ -5227,6 +5529,8 @@ function applyDefaults() {
   S.look = "window";        // camera in its own frame, matching the picture
   S.mode = "off";           // no background removal
   S.bgKey = "green";        // studio green behind
+  S.wipe = "off";           // the room stays unless you ask for it to go
+  pressSeg("segWipe", "off");
   pressSeg("segLook", "window");
   pressSeg("segMode", "off");
   pressSeg("segBg", "green");
