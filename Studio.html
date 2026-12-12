@@ -737,7 +737,7 @@ function fileExt() {
   return f ? f[2] : "webm";
 }
 
-const BUILD = "2026-12-12a";   /* shown in the tally bar and printed at the top of
+const BUILD = "2026-12-12b";   /* shown in the tally bar and printed at the top of
    every assembly log, so which file the browser actually loaded is never a guess */
 const ovCache = new Map();      // rendered overlays, keyed by what they depend on
 const HAS_GAS = (typeof google !== "undefined" && google.script && google.script.run);
@@ -4499,33 +4499,61 @@ function minBytes(seg) { return seg && seg.imported ? 1024 : 50000; }
    assembles. Background removal is never allowed to cost you the broadcast.
    ============================================================ */
 
-let segModel = null, segLoading = null;
+let segModel = null, segLoading = null, segBase = null;
 
 /* The model is served from the repo beside the video engine, for the same
-   reason: a school network is not something to depend on at 7:40 in the morning. */
+   reason: a school network is not something to depend on at 7:40 in the morning.
+
+   It is looked for in a seg folder first and then beside Studio.html, because
+   GitHub's uploader puts files wherever it likes and a tidy folder is not worth
+   a morning of deleting and re-uploading. Whichever answers is used for the
+   model files too, so the two never disagree.
+
+   The reply is checked by its first bytes rather than its content type: a page
+   host answers a missing file with a web page, and a web page that calls itself
+   JavaScript is how an afternoon disappears. */
+async function findSeg() {
+  if (segBase) return segBase;
+  const tried = [];
+  for (const base of ["./seg/", "./"]) {
+    const url = base + "selfie_segmentation.js?b=" + BUILD;
+    try {
+      const r = await fetch(url, { cache: "no-store" });
+      if (!r.ok) { tried.push(base + " → " + r.status); continue; }
+      const head = (await r.clone().text()).slice(0, 200).trim();
+      if (head.startsWith("<")) { tried.push(base + " → a web page, not the script"); continue; }
+      segBase = base;
+      return base;
+    } catch (e) { tried.push(base + " → " + (e && e.message || e)); }
+  }
+  throw new Error("the background remover is not installed (" + tried.join("; ") +
+    ") — the seven selfie_segmentation files need to be in the repo, either in a " +
+    "seg folder or next to Studio.html");
+}
+
 function segEngine() {
   if (segModel) return Promise.resolve(segModel);
   if (segLoading) return segLoading;
   segLoading = (async () => {
+    const base = await findSeg();
     if (!window.SelfieSegmentation) {
       await new Promise((ok, no) => {
         const s = document.createElement("script");
-        s.src = "./seg/selfie_segmentation.js?b=" + BUILD;
+        s.src = base + "selfie_segmentation.js?b=" + BUILD;
         s.onload = ok;
-        s.onerror = () => no(new Error("the background remover is not installed — " +
-          "upload the seg folder to the repo next to Studio.html"));
+        s.onerror = () => no(new Error("the background remover would not start up"));
         document.head.appendChild(s);
       });
     }
     if (!window.SelfieSegmentation)
       throw new Error("the background remover did not start");
-    const m = new window.SelfieSegmentation({ locateFile: f => "./seg/" + f });
+    const m = new window.SelfieSegmentation({ locateFile: f => base + f });
     m.setOptions({ modelSelection: 1 });   // the landscape model, built for webcam framing
     await m.initialize();
     segModel = m;
     return m;
-  })();
-  try { return segLoading; } catch (e) { segLoading = null; throw e; }
+  })().catch(e => { segLoading = null; throw e; });
+  return segLoading;
 }
 
 /* One frame in, the silhouette out. The model answers through a callback, so
