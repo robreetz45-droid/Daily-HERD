@@ -446,9 +446,9 @@ kbd{font-family:var(--mono);font-size:11px;background:#071310;border:1px solid v
           <p class="note">Each segment dips to black at its ends, so the joins land as soft transitions instead of hard jumps. It is applied when the clip is prepared, so it costs nothing at assembly.</p>
           <div class="field" style="margin-top:10px"><label>Open length</label>
             <div class="seg" id="segOpenDur">
+              <button data-d="5" aria-pressed="true">5 sec</button>
               <button data-d="8" aria-pressed="false">8 sec</button>
-              <button data-d="10" aria-pressed="true">10 sec</button>
-              <button data-d="12" aria-pressed="false">12 sec</button>
+              <button data-d="10" aria-pressed="false">10 sec</button>
             </div>
           </div>
           <div class="field"><label>Line under the title</label>
@@ -485,11 +485,12 @@ kbd{font-family:var(--mono);font-size:11px;background:#071310;border:1px solid v
           </div>
           <div class="field"><label>Remove the room</label>
             <div class="seg" id="segWipe">
-              <button data-w="off" aria-pressed="true">Off</button>
-              <button data-w="logo" aria-pressed="false">MV logo behind</button>
+              <button data-w="white" aria-pressed="true">MV on white</button>
+              <button data-w="logo" aria-pressed="false">MV on green</button>
               <button data-w="plain" aria-pressed="false">Backdrop only</button>
+              <button data-w="off" aria-pressed="false">Off</button>
             </div>
-            <p class="note">This is the one VEED did. It runs <b>at assembly</b>, not while you record — so it has all the time it needs to cut a clean edge and hold it steady from frame to frame, instead of guessing in a thirtieth of a second. Your room comes out, the brand backdrop goes in, and with <b>MV logo behind</b> the mark sits behind your shoulder. Everything else — the frame, the banner, the story pictures, slides, inserted clips — is untouched. It adds roughly a minute of processing per minute of anchor footage, so leave it <b>Off</b> on a day you are in a hurry.</p>
+            <p class="note">This is the one VEED did. It runs <b>at assembly</b>, not while you record — so it has all the time it needs to cut a clean edge and hold it steady from frame to frame, instead of guessing in a thirtieth of a second. Everything else — the frame, the banner, the story pictures, slides, inserted clips — is untouched. <b>MV on white</b> is the default and the best of the three: the light plate sets you off against the dark green HERD frame, and it also hides the edge, because whatever survives the matte is a thin bit of the bright room — invisible on white, obvious on green. It adds roughly a minute of processing per minute of anchor footage, so switch it <b>Off</b> on a morning you are in a hurry.</p>
           </div>
           <div id="matteBox">
           <div class="field"><label>Cutout method</label>
@@ -737,7 +738,7 @@ function fileExt() {
   return f ? f[2] : "webm";
 }
 
-const BUILD = "2026-12-12b";   /* shown in the tally bar and printed at the top of
+const BUILD = "2026-12-12c";   /* shown in the tally bar and printed at the top of
    every assembly log, so which file the browser actually loaded is never a guess */
 const ovCache = new Map();      // rendered overlays, keyed by what they depend on
 const HAS_GAS = (typeof google !== "undefined" && google.script && google.script.run);
@@ -762,7 +763,7 @@ const S = {
   segs: [], armed: null, cd: 0, cdT0: 0, paused: false, pausedAt: 0, pausedTotal: 0, discard: false,
   stream: null, audioStream: null,
   mode: "off", look: "window", bgKey: "green", anchor: "right",
-  wipe: "off",          // assembly-time background removal: off | logo | plain
+  wipe: "white",        // assembly-time background removal: white | logo | plain | off
   autoInv: false, invSum: 0, invN: 0, invDone: false, maskOK: false, shownKey: "open",
   mirror: true, measured: false, shellH: 360, maxScroll: null, nowWord: null, lastSeg: 0, maskReady: false,
   segmenter: null, aiReady: false, plate: null,
@@ -4575,15 +4576,30 @@ function scratchCanvas(W, H) {
   const c = document.createElement("canvas"); c.width = W; c.height = H; return c;
 }
 
-/* The model hands back a probability per pixel. Taken raw it leaves a pale rim
-   of the old room around the shoulders and hair. Moving the ramp inward removes
-   the rim; blurring it afterwards stops the edge reading as a paper cut-out. */
-const WIPE = { lo: 0.42, hi: 0.62, feather: 2, carry: 0.35 };
+/* The model answers on a 256-by-144 grid, so its matte arrives about a fifth of
+   the size of the picture. Blown straight up to full frame and then cut at a
+   threshold, that grid shows: the edge comes out as visible stair-steps, which
+   is the blockiness around the shoulders and the cap.
+
+   Blurring the matte AFTER it is enlarged but BEFORE the edge is cut turns the
+   grid into a real gradient, so the cut follows a smooth contour instead of the
+   model's pixel boundaries. The blur also spreads the matte outward, which would
+   drag a rim of the old room along with it — so the cut is moved inward by the
+   same amount to compensate. That is what `lo` and `hi` sitting well above a
+   half are doing. The blur also swallows small specks, which is what cleans up
+   the stray flecks that used to appear off to the side.
+
+   These two numbers are the ones to adjust if the edge is ever wrong: raise them
+   together to cut tighter (less room, more risk of shaving an ear), lower them
+   to cut looser. */
+const WIPE = { grow: 8, lo: 0.55, hi: 0.70, feather: 2, carry: 0.35 };
 
 function shapeMatte(src, W, H, sc) {
   const x = sc.mask.getContext("2d", { willReadFrequently: true });
   x.clearRect(0, 0, W, H);
+  if (WIPE.grow > 0) x.filter = "blur(" + WIPE.grow + "px)";
   x.drawImage(src, 0, 0, W, H);
+  x.filter = "none";
   const d = x.getImageData(0, 0, W, H), p = d.data;
   const span = Math.max(0.001, WIPE.hi - WIPE.lo);
   for (let i = 0; i < p.length; i += 4) {
@@ -4618,28 +4634,73 @@ function holdMatte(mask, W, H, sc) {
   return sc.blend;
 }
 
-/* What goes in the room's place: the show's own backdrop, with the MV mark set
-   behind the shoulder when it is wanted. Drawn once and reused for every frame. */
-function wipeBackdrop(W, H) {
-  const c = scratchCanvas(W, H), x = c.getContext("2d");
-  const plate = bgImgs[S.bgKey];
-  if (plate && plate.complete && plate.naturalWidth) {
-    const k = Math.max(W / plate.naturalWidth, H / plate.naturalHeight);
-    x.drawImage(plate, (W - plate.naturalWidth * k) / 2, (H - plate.naturalHeight * k) / 2,
-      plate.naturalWidth * k, plate.naturalHeight * k);
-  } else {
-    const g = x.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, "#0E4A2E"); g.addColorStop(1, "#06281A");
-    x.fillStyle = g; x.fillRect(0, 0, W, H);
+/* The MV mark is drawn in white with green letterforms, which disappears on a
+   white plate. Dropping the near-white pixels leaves the green letterforms on
+   their own — the mark as it reads on light paper. Built once and kept. */
+let greenMarkCache = null;
+function greenMark() {
+  if (greenMarkCache) return greenMarkCache;
+  if (!(openLogo.complete && openLogo.naturalWidth)) return null;
+  const w = openLogo.naturalWidth, h = openLogo.naturalHeight;
+  const c = scratchCanvas(w, h), x = c.getContext("2d", { willReadFrequently: true });
+  x.drawImage(openLogo, 0, 0);
+  const d = x.getImageData(0, 0, w, h), p = d.data;
+  for (let i = 0; i < p.length; i += 4) {
+    if (p[i] > 220 && p[i + 1] > 220 && p[i + 2] > 220) p[i + 3] = 0;
   }
-  if (S.wipe === "logo" && openLogo.complete && openLogo.naturalWidth) {
-    const lw = openLogo.naturalWidth, lh = openLogo.naturalHeight;
-    const k = Math.min(W * 0.5 / lw, H * 0.5 / lh);
-    x.globalAlpha = 0.8;
-    x.drawImage(openLogo, (W - lw * k) / 2, (H - lh * k) / 2.15, lw * k, lh * k);
-    x.globalAlpha = 1;
-  }
+  x.putImageData(d, 0, 0);
+  greenMarkCache = c;
   return c;
+}
+
+/* What goes in the room's place. Drawn once and reused for every frame.
+
+   The whole plate is mirrored when the take is, because compositing flips an
+   anchor take to undo the mirror you see in the lens — and that flip lands on
+   whatever is behind you too. Mirroring here first means the MV reads the right
+   way round in the finished show. This is why the logo came out backwards. */
+function wipeBackdrop(W, H, willFlip) {
+  const c = scratchCanvas(W, H), x = c.getContext("2d");
+
+  if (S.wipe === "white") {
+    /* Light plate: it sets the anchor off against the dark green HERD frame,
+       and it hides what is left of the edge, because the little that survives
+       the matte is the bright room — invisible against white, obvious on green. */
+    const g = x.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#FFFFFF"); g.addColorStop(1, "#E6EDE8");
+    x.fillStyle = g; x.fillRect(0, 0, W, H);
+    const mark = greenMark();
+    if (mark) {
+      const k = Math.min(W * 0.52 / mark.width, H * 0.52 / mark.height);
+      x.globalAlpha = 0.28;              // a watermark, not a second subject
+      x.drawImage(mark, (W - mark.width * k) / 2, (H - mark.height * k) / 2.15,
+        mark.width * k, mark.height * k);
+      x.globalAlpha = 1;
+    }
+  } else {
+    const plate = bgImgs[S.bgKey];
+    if (plate && plate.complete && plate.naturalWidth) {
+      const k = Math.max(W / plate.naturalWidth, H / plate.naturalHeight);
+      x.drawImage(plate, (W - plate.naturalWidth * k) / 2, (H - plate.naturalHeight * k) / 2,
+        plate.naturalWidth * k, plate.naturalHeight * k);
+    } else {
+      const g = x.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, "#0E4A2E"); g.addColorStop(1, "#06281A");
+      x.fillStyle = g; x.fillRect(0, 0, W, H);
+    }
+    if (S.wipe === "logo" && openLogo.complete && openLogo.naturalWidth) {
+      const lw = openLogo.naturalWidth, lh = openLogo.naturalHeight;
+      const k = Math.min(W * 0.5 / lw, H * 0.5 / lh);
+      x.globalAlpha = 0.8;
+      x.drawImage(openLogo, (W - lw * k) / 2, (H - lh * k) / 2.15, lw * k, lh * k);
+      x.globalAlpha = 1;
+    }
+  }
+
+  if (!willFlip) return c;
+  const m = scratchCanvas(W, H), mx = m.getContext("2d");
+  mx.translate(W, 0); mx.scale(-1, 1); mx.drawImage(c, 0, 0);
+  return m;
 }
 
 function canvasToBytes(c) {
@@ -4688,7 +4749,9 @@ async function matteTake(ff, seg, srcName, cleanup) {
 
     const sc = { mask: scratchCanvas(W, H), soft: scratchCanvas(W, H),
                  prev: scratchCanvas(W, H), blend: scratchCanvas(W, H), hasPrev: false };
-    const plate = wipeBackdrop(W, H);
+    /* Compositing mirrors an anchor take unless mirroring is switched off, so
+       the plate behind has to be mirrored to match. */
+    const plate = wipeBackdrop(W, H, S.mirror !== false);
     const cut = scratchCanvas(W, H), cutX = cut.getContext("2d");
     const out = scratchCanvas(W, H), outX = out.getContext("2d");
 
@@ -5557,8 +5620,9 @@ function applyDefaults() {
   S.look = "window";        // camera in its own frame, matching the picture
   S.mode = "off";           // no background removal
   S.bgKey = "green";        // studio green behind
-  S.wipe = "off";           // the room stays unless you ask for it to go
-  pressSeg("segWipe", "off");
+  S.wipe = "white";         // the room comes out, MV mark on a white plate
+  pressSeg("segWipe", "white");
+  pressSeg("segOpenDur", "5");
   pressSeg("segLook", "window");
   pressSeg("segMode", "off");
   pressSeg("segBg", "green");
