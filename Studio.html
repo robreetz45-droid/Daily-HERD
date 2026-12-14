@@ -738,7 +738,7 @@ function fileExt() {
   return f ? f[2] : "webm";
 }
 
-const BUILD = "2026-12-12c";   /* shown in the tally bar and printed at the top of
+const BUILD = "2026-12-14b";   /* shown in the tally bar and printed at the top of
    every assembly log, so which file the browser actually loaded is never a guess */
 const ovCache = new Map();      // rendered overlays, keyed by what they depend on
 const HAS_GAS = (typeof google !== "undefined" && google.script && google.script.run);
@@ -4594,6 +4594,121 @@ function scratchCanvas(W, H) {
    to cut looser. */
 const WIPE = { grow: 8, lo: 0.55, hi: 0.70, feather: 2, carry: 0.35 };
 
+/* THE BOTTOM OF THE FRAME
+
+   The model reads the top two-thirds of a picture properly and then gives up.
+   Measured on a real frame from the office: pennants on the wall 0.00, the
+   ceiling 0.00, the horse decal 0.27 — all correct — and then every column
+   across the bottom fifth reported 1.00, full confidence, whatever was actually
+   there. That is why the shelf and the wall survived along the bottom edge. It
+   is a bias in how the model was trained, not uncertainty, so no threshold and
+   no other model setting touches it.
+
+   So the silhouette is taken from the last rows the model still gets right,
+   carried straight down, and allowed to splay outward for shoulders. Whichever
+   of the two mattes is SMALLER at each pixel wins, which means this can only
+   remove — it can never invent an edge the model did not already see.
+
+   The splay is deliberately generous. Cutting too tight punches a notch out of
+   a shoulder, which looks far worse than a bit of leftover wall. */
+const GUARD = { from: 0.60, splay: 0.035 };
+
+function guardBottom(full, W, H, sc) {
+  const cut = Math.round(GUARD.from * H), band = Math.max(2, Math.round(H * 0.05));
+
+  const ex = sc.env.getContext("2d");
+  ex.clearRect(0, 0, W, H);
+  ex.drawImage(full, 0, 0, W, cut, 0, 0, W, cut);              // above: as the model saw it
+  ex.drawImage(full, 0, cut - band, W, band, 0, cut, W, H - cut); // below: trust band, extruded
+
+  const sx = sc.envSoft.getContext("2d");
+  sx.clearRect(0, 0, W, H);
+  sx.filter = "blur(" + Math.round(W * GUARD.splay) + "px)";
+  sx.drawImage(sc.env, 0, 0);
+  sx.filter = "none";
+
+  const gx = sc.guard.getContext("2d", { willReadFrequently: true });
+  gx.clearRect(0, 0, W, H);
+  gx.drawImage(full, 0, 0);
+  const a = gx.getImageData(0, 0, W, H), b = sx.getImageData(0, 0, W, H);
+  const pa = a.data, pb = b.data;
+  for (let i = 0; i < pa.length; i += 4) {
+    const v = pa[i] < pb[i] ? pa[i] : pb[i];
+    pa[i] = pa[i + 1] = pa[i + 2] = v; pa[i + 3] = 255;
+  }
+  gx.putImageData(a, 0, 0);
+  return sc.guard;
+}
+
+/* ISLANDS
+
+   Once the bottom of the frame is cured, whatever the model wrongly kept —
+   a decal on the wall, a poster, a chair back — is usually left floating as its
+   own separate patch, no longer joined to the anchor. A person is one connected
+   shape, so keeping only the patch the anchor occupies removes those and
+   nothing else.
+
+   The search runs on a quarter-size copy. Patches big enough to be visible
+   survive the shrink easily, and it keeps this to a couple of milliseconds a
+   frame instead of thirty. */
+function keepMainShape(mask, W, H, sc) {
+  const w = sc.tiny.width, h = sc.tiny.height, n = w * h;
+  const tx = sc.tiny.getContext("2d", { willReadFrequently: true });
+  tx.clearRect(0, 0, w, h);
+  tx.drawImage(mask, 0, 0, w, h);
+  const src = tx.getImageData(0, 0, w, h).data;
+
+  const on = sc.on || (sc.on = new Uint8Array(n));
+  const lab = sc.lab || (sc.lab = new Int32Array(n));
+  const stack = sc.stack || (sc.stack = new Int32Array(n));
+  for (let i = 0; i < n; i++) { on[i] = src[i * 4] > 127 ? 1 : 0; lab[i] = 0; }
+
+  let best = 0, bestSize = 0, mark = 0;
+  for (let s = 0; s < n; s++) {
+    if (!on[s] || lab[s]) continue;
+    mark++;
+    let top = 0, size = 0;
+    stack[top++] = s; lab[s] = mark;
+    while (top) {
+      const q = stack[--top]; size++;
+      const qx = q % w, qy = (q / w) | 0;
+      if (qx > 0     && on[q - 1] && !lab[q - 1]) { lab[q - 1] = mark; stack[top++] = q - 1; }
+      if (qx < w - 1 && on[q + 1] && !lab[q + 1]) { lab[q + 1] = mark; stack[top++] = q + 1; }
+      if (qy > 0     && on[q - w] && !lab[q - w]) { lab[q - w] = mark; stack[top++] = q - w; }
+      if (qy < h - 1 && on[q + w] && !lab[q + w]) { lab[q + w] = mark; stack[top++] = q + w; }
+    }
+    if (size > bestSize) { bestSize = size; best = mark; }
+  }
+  if (!best) return mask;                       // nothing found: leave it alone
+
+  const keep = tx.createImageData(w, h), kp = keep.data;
+  for (let i = 0; i < n; i++) {
+    const v = lab[i] === best ? 255 : 0;
+    kp[i * 4] = kp[i * 4 + 1] = kp[i * 4 + 2] = v; kp[i * 4 + 3] = 255;
+  }
+  tx.putImageData(keep, 0, 0);
+
+  /* back up to full size, softened so the quarter-size grid never shows, and
+     multiplied in — again, this can only remove */
+  const ux = sc.keep.getContext("2d", { willReadFrequently: true });
+  ux.clearRect(0, 0, W, H);
+  ux.filter = "blur(" + Math.max(1, Math.round(W * 0.004)) + "px)";
+  ux.drawImage(sc.tiny, 0, 0, W, H);
+  ux.filter = "none";
+
+  const ox = sc.island.getContext("2d", { willReadFrequently: true });
+  ox.clearRect(0, 0, W, H);
+  ox.drawImage(mask, 0, 0);
+  const a = ox.getImageData(0, 0, W, H), b = ux.getImageData(0, 0, W, H);
+  const pa = a.data, pb = b.data;
+  for (let i = 0; i < pa.length; i += 4) {
+    const v = (pa[i] * pb[i]) / 255 | 0;
+    pa[i] = pa[i + 1] = pa[i + 2] = v; pa[i + 3] = 255;
+  }
+  ox.putImageData(a, 0, 0);
+  return sc.island;
+}
+
 function shapeMatte(src, W, H, sc) {
   const x = sc.mask.getContext("2d", { willReadFrequently: true });
   x.clearRect(0, 0, W, H);
@@ -4748,7 +4863,12 @@ async function matteTake(ff, seg, srcName, cleanup) {
     plog("   removing the room — " + total + " frames at " + W + "×" + H + "…");
 
     const sc = { mask: scratchCanvas(W, H), soft: scratchCanvas(W, H),
-                 prev: scratchCanvas(W, H), blend: scratchCanvas(W, H), hasPrev: false };
+                 prev: scratchCanvas(W, H), blend: scratchCanvas(W, H),
+                 full: scratchCanvas(W, H), env: scratchCanvas(W, H),
+                 envSoft: scratchCanvas(W, H), guard: scratchCanvas(W, H),
+                 keep: scratchCanvas(W, H), island: scratchCanvas(W, H),
+                 tiny: scratchCanvas(Math.max(80, W >> 2), Math.max(45, H >> 2)),
+                 hasPrev: false };
     /* Compositing mirrors an anchor take unless mirroring is switched off, so
        the plate behind has to be mirrored to match. */
     const plate = wipeBackdrop(W, H, S.mirror !== false);
@@ -4785,7 +4905,13 @@ async function matteTake(ff, seg, srcName, cleanup) {
       });
 
       const raw = await segOneFrame(model, video);
-      const held = holdMatte(shapeMatte(raw, W, H, sc), W, H, sc);
+      /* the model's matte arrives small; bring it to full size once, then cure
+         the bottom of the frame before the edge is shaped */
+      const fx = sc.full.getContext("2d");
+      fx.clearRect(0, 0, W, H);
+      fx.drawImage(raw, 0, 0, W, H);
+      const cured = keepMainShape(guardBottom(sc.full, W, H, sc), W, H, sc);
+      const held = holdMatte(shapeMatte(cured, W, H, sc), W, H, sc);
 
       cutX.globalCompositeOperation = "source-over";
       cutX.clearRect(0, 0, W, H);
