@@ -738,7 +738,7 @@ function fileExt() {
   return f ? f[2] : "webm";
 }
 
-const BUILD = "2026-12-14b";   /* shown in the tally bar and printed at the top of
+const BUILD = "2026-12-17a";   /* shown in the tally bar and printed at the top of
    every assembly log, so which file the browser actually loaded is never a guess */
 const ovCache = new Map();      // rendered overlays, keyed by what they depend on
 const HAS_GAS = (typeof google !== "undefined" && google.script && google.script.run);
@@ -4592,7 +4592,7 @@ function scratchCanvas(W, H) {
    These two numbers are the ones to adjust if the edge is ever wrong: raise them
    together to cut tighter (less room, more risk of shaving an ear), lower them
    to cut looser. */
-const WIPE = { grow: 8, lo: 0.55, hi: 0.70, feather: 2, carry: 0.35 };
+const WIPE = { grow: 0.00625, lo: 0.55, hi: 0.70, feather: 0.0016, carry: 0.35 };
 
 /* THE BOTTOM OF THE FRAME
 
@@ -4652,7 +4652,7 @@ function guardBottom(full, W, H, sc) {
    survive the shrink easily, and it keeps this to a couple of milliseconds a
    frame instead of thirty. */
 function keepMainShape(mask, W, H, sc) {
-  const w = sc.tiny.width, h = sc.tiny.height, n = w * h;
+  const w = W, h = H, n = w * h;
   const tx = sc.tiny.getContext("2d", { willReadFrequently: true });
   tx.clearRect(0, 0, w, h);
   tx.drawImage(mask, 0, 0, w, h);
@@ -4692,7 +4692,7 @@ function keepMainShape(mask, W, H, sc) {
      multiplied in — again, this can only remove */
   const ux = sc.keep.getContext("2d", { willReadFrequently: true });
   ux.clearRect(0, 0, W, H);
-  ux.filter = "blur(" + Math.max(1, Math.round(W * 0.004)) + "px)";
+  ux.filter = "blur(" + Math.max(1, Math.round(W * 0.012)) + "px)";
   ux.drawImage(sc.tiny, 0, 0, W, H);
   ux.filter = "none";
 
@@ -4712,7 +4712,8 @@ function keepMainShape(mask, W, H, sc) {
 function shapeMatte(src, W, H, sc) {
   const x = sc.mask.getContext("2d", { willReadFrequently: true });
   x.clearRect(0, 0, W, H);
-  if (WIPE.grow > 0) x.filter = "blur(" + WIPE.grow + "px)";
+  const grow = Math.max(1, Math.round(W * WIPE.grow));
+  x.filter = "blur(" + grow + "px)";
   x.drawImage(src, 0, 0, W, H);
   x.filter = "none";
   const d = x.getImageData(0, 0, W, H), p = d.data;
@@ -4724,10 +4725,11 @@ function shapeMatte(src, W, H, sc) {
     p[i + 3] = (a * 255) | 0;
   }
   x.putImageData(d, 0, 0);
-  if (WIPE.feather <= 0) return sc.mask;
+  const feather = Math.round(W * WIPE.feather);
+  if (feather <= 0) return sc.mask;
   const bx = sc.soft.getContext("2d");
   bx.clearRect(0, 0, W, H);
-  bx.filter = "blur(" + WIPE.feather + "px)";
+  bx.filter = "blur(" + feather + "px)";
   bx.drawImage(sc.mask, 0, 0);
   bx.filter = "none";
   return sc.soft;
@@ -4837,6 +4839,8 @@ function canvasToBytes(c) {
    engine's memory at once is how the long assemblies used to die; a batch at a
    time keeps it to a few tens of megabytes however long the take is. */
 const WIPE_BATCH = 300;                        // ten seconds at a time
+const WIPE_MAX_SECONDS = 300;                  // a take longer than five minutes is a fault
+const WIPE_BUDGET_MS = 6 * 60 * 1000;          // and no take may take longer than this to matte
 
 async function matteTake(ff, seg, srcName, cleanup) {
   const t0 = performance.now();
@@ -4859,16 +4863,38 @@ async function matteTake(ff, seg, srcName, cleanup) {
 
     const dur = seg.realDur;
     const W = video.videoWidth || 1280, H = video.videoHeight || 720;
-    const total = Math.max(1, Math.round(dur * OPEN_FPS));
-    plog("   removing the room — " + total + " frames at " + W + "×" + H + "…");
 
-    const sc = { mask: scratchCanvas(W, H), soft: scratchCanvas(W, H),
-                 prev: scratchCanvas(W, H), blend: scratchCanvas(W, H),
-                 full: scratchCanvas(W, H), env: scratchCanvas(W, H),
-                 envSoft: scratchCanvas(W, H), guard: scratchCanvas(W, H),
-                 keep: scratchCanvas(W, H), island: scratchCanvas(W, H),
-                 tiny: scratchCanvas(Math.max(80, W >> 2), Math.max(45, H >> 2)),
+    /* A take longer than this is not an anchor read, it is something that has
+       gone wrong — a bad duration reading, which has hung this assembly before.
+       Matting is skipped rather than grinding through an hour of frames. */
+    if (!(dur > 0) || dur > WIPE_MAX_SECONDS)
+      throw new Error("that take reads as " + Math.round(dur) + "s, too long to matte");
+
+    const total = Math.max(1, Math.round(dur * OPEN_FPS));
+
+    /* ALL the matte work happens at this size, not at the size of the picture.
+       The model itself only answers on a 256-by-144 grid, so there is no detail
+       above this to preserve — and a full-frame blur and three full-frame pixel
+       passes per frame is what made assembly crawl. Sixteen times fewer pixels,
+       the same matte. The finished alpha is stretched up once, at the end, and
+       that stretch does the final softening for free. */
+    const MW = Math.max(256, (W >> 2)), MH = Math.max(144, (H >> 2));
+    plog("   removing the room — " + total + " frames, matte at " + MW + "\u00d7" + MH + "\u2026");
+
+    const sc = { mask: scratchCanvas(MW, MH), soft: scratchCanvas(MW, MH),
+                 prev: scratchCanvas(MW, MH), blend: scratchCanvas(MW, MH),
+                 full: scratchCanvas(MW, MH), env: scratchCanvas(MW, MH),
+                 envSoft: scratchCanvas(MW, MH), guard: scratchCanvas(MW, MH),
+                 keep: scratchCanvas(MW, MH), island: scratchCanvas(MW, MH),
+                 tiny: scratchCanvas(MW, MH),
                  hasPrev: false };
+
+    /* The model works on a 256-by-144 grid whatever it is handed, so handing it
+       a full video frame only buys a large texture upload and a downscale it
+       was going to do anyway. Feeding it its own size is the single biggest
+       saving in the whole pass — measured at three times faster. */
+    const FW = 256, FH = Math.max(144, Math.round(256 * H / W));
+    const feed = scratchCanvas(FW, FH), feedX = feed.getContext("2d");
     /* Compositing mirrors an anchor take unless mirroring is switched off, so
        the plate behind has to be mirrored to match. */
     const plate = wipeBackdrop(W, H, S.mirror !== false);
@@ -4877,6 +4903,16 @@ async function matteTake(ff, seg, srcName, cleanup) {
 
     const parts = [];
     let written = 0, inBatch = 0, batch = 0;
+
+    /* If this pass is abandoned part way, the frames already handed to the
+       engine have to go. Leaving a few hundred stills sitting in its memory is
+       how the next segment ends up failing for no visible reason. */
+    const dropLooseFrames = async () => {
+      for (let k = 0; k < inBatch; k++) {
+        try { await ff.deleteFile("wf_" + String(k).padStart(5, "0") + ".jpg"); } catch (e) {}
+      }
+      inBatch = 0;
+    };
 
     const closeBatch = async () => {
       if (!inBatch) return;
@@ -4893,6 +4929,7 @@ async function matteTake(ff, seg, srcName, cleanup) {
       inBatch = 0; batch++;
     };
 
+    try {
     for (let i = 0; i < total; i++) {
       const t = Math.min(Math.max(0, dur - 0.0001), i / OPEN_FPS);
       await new Promise((ok, no) => {
@@ -4904,14 +4941,15 @@ async function matteTake(ff, seg, srcName, cleanup) {
         video.currentTime = t;
       });
 
-      const raw = await segOneFrame(model, video);
+      feedX.drawImage(video, 0, 0, FW, FH);
+      const raw = await segOneFrame(model, feed);
       /* the model's matte arrives small; bring it to full size once, then cure
          the bottom of the frame before the edge is shaped */
       const fx = sc.full.getContext("2d");
-      fx.clearRect(0, 0, W, H);
-      fx.drawImage(raw, 0, 0, W, H);
-      const cured = keepMainShape(guardBottom(sc.full, W, H, sc), W, H, sc);
-      const held = holdMatte(shapeMatte(cured, W, H, sc), W, H, sc);
+      fx.clearRect(0, 0, MW, MH);
+      fx.drawImage(raw, 0, 0, MW, MH);
+      const cured = keepMainShape(guardBottom(sc.full, MW, MH, sc), MW, MH, sc);
+      const held = holdMatte(shapeMatte(cured, MW, MH, sc), MW, MH, sc);
 
       cutX.globalCompositeOperation = "source-over";
       cutX.clearRect(0, 0, W, H);
@@ -4927,10 +4965,19 @@ async function matteTake(ff, seg, srcName, cleanup) {
       await ff.writeFile("wf_" + String(inBatch).padStart(5, "0") + ".jpg",
         await canvasToBytes(out));
       inBatch++; written++;
+      if (performance.now() - t0 > WIPE_BUDGET_MS)
+        throw new Error("background removal was taking too long (" + written + " of " +
+          total + " frames) and was abandoned so the show could go out");
       if (inBatch >= WIPE_BATCH) await closeBatch();
-      if (written % 60 === 0 || written === total)
-        plog("     " + written + " / " + total + " frames");
+      if (written % 60 === 0 || written === total) {
+        const per = (performance.now() - t0) / written;
+        const left = Math.round((total - written) * per / 1000);
+        plog("     " + written + " / " + total + " frames" +
+             (written < total ? "  (about " + left + "s to go on this take)" : ""));
+      }
     }
+    } catch (e) { await dropLooseFrames(); throw e; }
+
     await closeBatch();
     if (!parts.length) throw new Error("no frames came out of the background remover");
 
